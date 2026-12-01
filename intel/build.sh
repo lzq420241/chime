@@ -40,7 +40,12 @@ if otool -L "$PACKAGE/Chime.app/Contents/MacOS/Chime" | grep -E '/(usr/local|opt
     echo 'Refusing non-portable dynamic dependencies' >&2
     exit 1
 fi
-"$PACKAGE/Chime.app/Contents/MacOS/Chime" --help >/dev/null
+# The IMK daemon deliberately rejects unsupported CLI flags with status 2.
+# This still exercises dyld/Swift startup without registering an input source on CI.
+SMOKE_STATUS=0
+"$PACKAGE/Chime.app/Contents/MacOS/Chime" --help > "$BUILD_ROOT/launch-smoke.log" 2>&1 || SMOKE_STATUS=$?
+test "$SMOKE_STATUS" -eq 2
+grep -Fq 'Chime is a macOS InputMethodKit daemon.' "$BUILD_ROOT/launch-smoke.log"
 TAG="$(python3 -c 'import json; print(json.load(open("release-metadata.json"))["release_tag"])')"
 # ZIP root must be Chime.app for the input method's native updater.
 ditto -c -k --norsrc --noextattr --keepParent "$PACKAGE/Chime.app" "dist/intel/Chime-$TAG-macos-x86_64.zip"
