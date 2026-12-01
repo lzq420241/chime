@@ -96,3 +96,16 @@ fn intel_cpu_last_actor_owner_joins_before_allocator_shutdown() {
     drop(last);
     assert!(done.load(Ordering::Acquire));
 }
+
+#[test]
+fn intel_cpu_beam_cancellation_observes_new_work_only_on_actor_thread() {
+    assert!(!cpu_request_superseded());
+    let (tx, rx) = flume::bounded(2);
+    CPU_COMMAND_QUEUE.with(|slot| *slot.borrow_mut() = Some(rx.clone()));
+    assert!(!cpu_request_superseded());
+    tx.send(beam(2)).unwrap();
+    assert!(cpu_request_superseded());
+    rx.try_recv().unwrap();
+    assert!(!cpu_request_superseded());
+    CPU_COMMAND_QUEUE.with(|slot| *slot.borrow_mut() = None);
+}

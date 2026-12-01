@@ -227,9 +227,11 @@ index ce5eb2d..0b2e2b6 100644
 +#[cfg(all(test, target_arch = "x86_64"))]
 +#[path = "intel_timing_tests.rs"]
 +mod intel_timing_tests;
+diff --git a/crates/neural/Cargo.toml b/crates/neural/Cargo.toml
+index 7d383e0..df52662 100644
 --- a/crates/neural/Cargo.toml
 +++ b/crates/neural/Cargo.toml
-@@ -21,3 +21,7 @@
+@@ -21,3 +21,7 @@ thiserror = { workspace = true }
  
  [dev-dependencies]
  tempfile = { workspace = true }
@@ -237,9 +239,44 @@ index ce5eb2d..0b2e2b6 100644
 +
 +[target.'cfg(target_arch = "aarch64")'.dependencies]
 +mlx-rs = { workspace = true, features = ["metal", "metal-jit"] }
+diff --git a/crates/neural/src/beam_decoder.rs b/crates/neural/src/beam_decoder.rs
+index 7545221..ab5f860 100644
+--- a/crates/neural/src/beam_decoder.rs
++++ b/crates/neural/src/beam_decoder.rs
+@@ -577,7 +577,7 @@ pub fn decode_constrained_beam(
+     dynamic_entities: &[DynamicEntity],
+ ) -> Vec<NeuralBeamCandidate> {
+     let n = raw_input.len();
+-    if n == 0 || beam_width == 0 {
++    if crate::worker::cpu_request_superseded() || n == 0 || beam_width == 0 {
+         return Vec::new();
+     }
+ 
+@@ -1118,6 +1118,9 @@ fn decode_constrained_beam_single(
+         saved_outgoing: None,
+         saved_root_kv: None,
+     };
++    if crate::worker::cpu_request_superseded() {
++        return empty_out();
++    }
+     let n = raw_input.len();
+ 
+     // Exact Bayesian Left-Boundary Token Healing (`P(B | A, C) = P(AB | C) / P(A | C)`):
+@@ -1544,6 +1547,9 @@ fn decode_constrained_beam_single(
+     };
+ 
+     for pos in start_pos..=n {
++        if crate::worker::cpu_request_superseded() {
++            return empty_out();
++        }
+         if buckets[pos].is_empty() || !can_reach_end[pos] {
+             continue;
+         }
+diff --git a/crates/neural/src/lib.rs b/crates/neural/src/lib.rs
+index 362e661..49165bc 100644
 --- a/crates/neural/src/lib.rs
 +++ b/crates/neural/src/lib.rs
-@@ -194,7 +194,10 @@
+@@ -194,7 +194,10 @@ impl SafetensorsReranker {
              if candidate.is_file()
                  && let Some(path_str) = candidate.to_str()
              {
@@ -250,9 +287,21 @@ index ce5eb2d..0b2e2b6 100644
                  break;
              }
          }
+@@ -737,6 +740,9 @@ impl SafetensorsReranker {
+             beam_width,
+             dynamic_entities,
+         );
++        if worker::cpu_request_superseded() {
++            return Vec::new();
++        }
+         if extra_stage1_candidates.is_empty() {
+             return ncands;
+         }
+diff --git a/crates/neural/src/mlx_backend.rs b/crates/neural/src/mlx_backend.rs
+index 5ab1bbb..e52b39b 100644
 --- a/crates/neural/src/mlx_backend.rs
 +++ b/crates/neural/src/mlx_backend.rs
-@@ -251,6 +251,15 @@
+@@ -251,6 +251,15 @@ impl MlxLinear {
              && let Some(scales) = raw.remove(&format!("{prefix}.scales"))
              && let Some(biases) = raw.remove(&format!("{prefix}.biases"))
          {
@@ -268,7 +317,7 @@ index ce5eb2d..0b2e2b6 100644
              Ok(Self::Quantized {
                  weight: w,
                  scales,
-@@ -654,6 +663,7 @@
+@@ -654,6 +663,7 @@ impl MlxTransformer {
          cfg: &ModelConfig,
          mut raw: HashMap<String, Array>,
      ) -> Result<Self, NeuralError> {
@@ -276,7 +325,7 @@ index ce5eb2d..0b2e2b6 100644
          let qcfg = cfg.quantization;
          let embed_qcfg = qcfg.map(|qc| QuantizationConfig {
              group_size: qc.embed_group_size.unwrap_or(qc.group_size),
-@@ -731,6 +741,7 @@
+@@ -731,6 +741,7 @@ impl MlxTransformer {
              ))
          })?;
  
@@ -284,7 +333,7 @@ index ce5eb2d..0b2e2b6 100644
          let act_dtype = self.final_norm.dtype();
          let mut lora_layers = Vec::with_capacity(self.config.num_hidden_layers);
          let mut to_eval: Vec<Array> = Vec::new();
-@@ -2252,6 +2263,7 @@
+@@ -2252,6 +2263,7 @@ impl EagleGhostHead {
                  st_path.display()
              ))
          })?;
@@ -292,7 +341,7 @@ index ce5eb2d..0b2e2b6 100644
          let qcfg = ecfg.quantization;
          let fc = MlxLinear::load(&mut raw, "eagle.fc", qcfg)?;
          let input_norm = take_tensor(&mut raw, "eagle.input_norm.weight")?;
-@@ -2517,3 +2529,15 @@
+@@ -2517,3 +2529,15 @@ fn transpose_2d(arr: &Array) -> Result<Array, NeuralError> {
  fn mlx_err(e: impl std::fmt::Display) -> NeuralError {
      NeuralError::Safetensors(e.to_string())
  }
@@ -308,31 +357,8 @@ index ce5eb2d..0b2e2b6 100644
 +    let _ = raw;
 +    Ok(())
 +}
---- a/crates/voice/Cargo.toml
-+++ b/crates/voice/Cargo.toml
-@@ -18,3 +18,6 @@
- 
- [dev-dependencies]
- tempfile = { workspace = true }
-+
-+[target.'cfg(target_arch = "aarch64")'.dependencies]
-+mlx-rs = { workspace = true, features = ["metal", "metal-jit"] }
---- a/crates/voice/src/model.rs
-+++ b/crates/voice/src/model.rs
-@@ -1584,7 +1584,10 @@
-         if candidate.is_file()
-             && let Some(path_str) = candidate.to_str()
-         {
--            let _ = mlx_rs::metal::set_metallib_path(path_str);
-+            #[cfg(target_arch = "aarch64")]
-+                let _ = mlx_rs::metal::set_metallib_path(path_str);
-+                #[cfg(not(target_arch = "aarch64"))]
-+                let _ = path_str;
-             break;
-         }
-     }
 diff --git a/crates/neural/src/worker.rs b/crates/neural/src/worker.rs
-index c12abc3..092ca91 100644
+index c12abc3..9555cf0 100644
 --- a/crates/neural/src/worker.rs
 +++ b/crates/neural/src/worker.rs
 @@ -174,6 +174,9 @@ pub struct AsyncRerankHandle {
@@ -345,16 +371,18 @@ index c12abc3..092ca91 100644
  }
  
  impl AsyncRerankHandle {
-@@ -210,7 +213,7 @@ impl AsyncRerankHandle {
+@@ -210,7 +213,9 @@ impl AsyncRerankHandle {
          let worker_busy = Arc::new(AtomicBool::new(false));
          let busy_flag = Arc::clone(&worker_busy);
  
 -        std::thread::spawn(move || {
 +        let _worker_thread = std::thread::spawn(move || {
++            #[cfg(target_arch = "x86_64")]
++            CPU_COMMAND_QUEUE.with(|slot| *slot.borrow_mut() = Some(cmd_rx.clone()));
              let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
                  Ok(r) => {
                      let _ = init_tx.send(Ok((
-@@ -264,11 +267,15 @@ impl AsyncRerankHandle {
+@@ -264,11 +269,15 @@ impl AsyncRerankHandle {
                  };
                  busy_flag.store(true, Ordering::Release);
                  let _busy_guard = BusyGuard(&busy_flag);
@@ -371,7 +399,7 @@ index c12abc3..092ca91 100644
                                  job = newer;
                              }
                              let bonuses = reranker.score_candidates_with_scoring_mode(
-@@ -294,7 +301,9 @@ impl AsyncRerankHandle {
+@@ -294,7 +303,9 @@ impl AsyncRerankHandle {
                              // are already queued, skip superseded jobs so the Metal GPU thread
                              // never builds a FIFO backlog that causes the final keystroke to miss
                              // its frame budget!
@@ -382,7 +410,7 @@ index c12abc3..092ca91 100644
                                  match next_cmd {
                                      ActorCmd::TimedOrAsync {
                                          job: newer_job,
-@@ -492,9 +501,11 @@ impl AsyncRerankHandle {
+@@ -492,9 +503,11 @@ impl AsyncRerankHandle {
                              mut req,
                              mut sync_reply_tx,
                          } => {
@@ -397,7 +425,7 @@ index c12abc3..092ca91 100644
                                  match next_cmd {
                                      ActorCmd::RouteATimedOrAsync {
                                          session_id: next_session,
-@@ -680,6 +691,9 @@ impl AsyncRerankHandle {
+@@ -680,6 +693,9 @@ impl AsyncRerankHandle {
              }
          });
  
@@ -407,7 +435,7 @@ index c12abc3..092ca91 100644
          let (config, lora_count, has_constrained_decoder, has_neural_ghost) = init_rx
              .recv()
              .map_err(|e| NeuralError::Safetensors(format!("worker init channel closed: {e}")))??;
-@@ -695,6 +709,8 @@ impl AsyncRerankHandle {
+@@ -695,6 +711,8 @@ impl AsyncRerankHandle {
              has_neural_ghost,
              tier2_active,
              worker_busy,
@@ -416,7 +444,7 @@ index c12abc3..092ca91 100644
          })
      }
  
-@@ -1063,3 +1079,52 @@ fn run_route_a_tier1_only(
+@@ -1063,3 +1081,72 @@ fn run_route_a_tier1_only(
      crate::apply_session_entity_bonus(&req.session_entities, &mut out);
      out
  }
@@ -435,7 +463,7 @@ index c12abc3..092ca91 100644
 +    ) {
 +        return cmd;
 +    }
-+    while let Ok(next) = rx.recv_timeout(Duration::from_millis(90)) {
++    while let Ok(next) = rx.recv_timeout(Duration::from_millis(200)) {
 +        match next {
 +            ActorCmd::Async(_)
 +            | ActorCmd::TimedOrAsync { .. }
@@ -469,6 +497,53 @@ index c12abc3..092ca91 100644
 +        }
 +    }
 +}
++
++#[cfg(target_arch = "x86_64")]
++thread_local! {
++    static CPU_COMMAND_QUEUE: std::cell::RefCell<Option<Receiver<ActorCmd>>> = const {
++        std::cell::RefCell::new(None)
++    };
++}
++
++// Cooperative cancellation is checked between beam steps/rescue passes. A new
++// queued command preempts obsolete CPU work; already-running MLX operations finish.
++pub(crate) fn cpu_request_superseded() -> bool {
++    #[cfg(target_arch = "x86_64")]
++    {
++        CPU_COMMAND_QUEUE.with(|slot| slot.borrow().as_ref().is_some_and(|rx| !rx.is_empty()))
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        false
++    }
++}
+diff --git a/crates/voice/Cargo.toml b/crates/voice/Cargo.toml
+index 365690f..fc3726e 100644
+--- a/crates/voice/Cargo.toml
++++ b/crates/voice/Cargo.toml
+@@ -18,3 +18,6 @@ thiserror = { workspace = true }
+ 
+ [dev-dependencies]
+ tempfile = { workspace = true }
++
++[target.'cfg(target_arch = "aarch64")'.dependencies]
++mlx-rs = { workspace = true, features = ["metal", "metal-jit"] }
+diff --git a/crates/voice/src/model.rs b/crates/voice/src/model.rs
+index 96ac03b..c11b3d7 100644
+--- a/crates/voice/src/model.rs
++++ b/crates/voice/src/model.rs
+@@ -1892,7 +1892,10 @@ fn configure_mlx_metallib(model_dir: &Path) {
+         if candidate.is_file()
+             && let Some(path_str) = candidate.to_str()
+         {
+-            let _ = mlx_rs::metal::set_metallib_path(path_str);
++            #[cfg(target_arch = "aarch64")]
++                let _ = mlx_rs::metal::set_metallib_path(path_str);
++                #[cfg(not(target_arch = "aarch64"))]
++                let _ = path_str;
+             break;
+         }
+     }
 diff --git a/macos/Sources/ChimeIME/ChimeBridge.swift b/macos/Sources/ChimeIME/ChimeBridge.swift
 index 728e070..a9a957a 100644
 --- a/macos/Sources/ChimeIME/ChimeBridge.swift

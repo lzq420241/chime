@@ -100,6 +100,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sid = e.create_session("com.apple.Notes");
     let r = type_keys(&mut e, sid, "jintiantianqihenhao", 30);
     await_first(&mut e, sid, "今天天气很好", r.generation_id);
+    // Start an expensive prefix, then resume typing while the actor is inside beam search.
+    // It must cancel that obsolete search and deliver the latest complete sentence.
+    let sid = e.create_session("com.apple.TextEdit");
+    type_keys(&mut e, sid, "jintiantian", 30);
+    thread::sleep(Duration::from_millis(400));
+    let r = type_keys(&mut e, sid, "qihenhao", 30);
+    await_first(&mut e, sid, "今天天气很好", r.generation_id);
+    println!("inflight_prefix_preempted=true");
     println!("ENGINE_TIMING_PROBE_PASSED");
     Ok(())
 }
