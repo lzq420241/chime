@@ -1,0 +1,3 @@
+# Preserve upstream vendor files and unified-patch context without whitespace warnings.
+intel/vendor/** -whitespace
+intel/compat.patch -whitespace

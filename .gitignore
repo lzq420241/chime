@@ -1,6 +1,10 @@
 /target
 /dist
 /macos/.build
+/.intel-build/
+/release-metadata.json
+/release-files/
+/release-notes.md
 __pycache__/
 *.pyc
 .DS_Store

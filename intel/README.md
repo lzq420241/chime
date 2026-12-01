@@ -1,0 +1,13 @@
+# Intel release channel
+
+`.github/workflows/intel-release.yml` checks the latest stable release of `tyrchen/chime` every six hours (UTC 00:17/06:17/12:17/18:17), and supports manual dispatch with `upstream_tag` and positive integer `revision`. Already published `intel-vX.Y.Z-rN` releases are skipped. Scheduling may be delayed by GitHub; GitHub also pauses scheduled workflows after prolonged repository inactivity, so keep Actions enabled.
+
+The workflow resolves the upstream tag to a commit, checks out that source independently, applies `compat.patch`, copies the patched mlx-sys 0.7.0 vendor, builds on **macos-15-intel** with Rust 1.98.0, verifies real 0.17.1 model decoding, tests the signed updater, then signs and publishes complete release assets. It does not overwrite the fork's main branch or force-merge upstream: source snapshots and exact upstream/automation commits are attached to every Release. Patch conflicts, missing upstream resource digests, failed tests or missing signing keys stop publication.
+
+`CHIME_INTEL_UPDATE_SIGNING_KEY` is an Ed25519 PEM private key in GitHub Actions Secrets. The matching raw public key is pinned in `IntelUpdateChannel.swift` and `update-public-key.txt`. Only the publish job receives the secret. Never commit the private key or silently replace the public key: deployed apps require the same trusted key. If the key is lost or rotated, existing clients require a deliberate migration signed by the old key or a manual reinstall.
+
+The updater reads the fork's releases, filters stable `intel-vX.Y.Z-rN` tags, selects the highest version/revision, verifies signed `intel-update.json` against `intel-update.sig`, and accepts only this repository's version-specific x86_64 ZIP. It verifies bundle identity, CPU architecture, version/revision, channel and codesign integrity before replacing a user-directory install. The previous app is retained for recovery. System-directory PKG updates and upstream ARM fallbacks are unavailable on Intel. Background checks preserve the existing prompt before installation.
+
+Initial migration: install the new Intel-Installer ZIP once, since earlier Intel experimental builds deliberately disabled all upstream updater entry points. The installer enables `auto_check_updates`; future app versions retain the same fork channel. The model remains pinned to 0.17.1; adding CPU-compatible models requires updating the pin and validation together.
+
+To rebuild the same upstream version after a CPU fix, dispatch with revision `2`, `3`, etc. Do not replace published release assets. To pause automatic releases, disable this workflow in Actions; clients retain their installed version. Automatic release packaging does not itself install the new version on this Mac.

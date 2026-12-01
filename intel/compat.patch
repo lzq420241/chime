@@ -1,0 +1,128 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,7 +28,7 @@
+ encoding_rs = "0.8"
+ flume = "0.12"
+ memmap2 = "0.9"
+-mlx-rs = { version = "0.34", features = ["metal", "metal-jit", "safetensors"] }
++mlx-rs = { version = "0.34", default-features = false, features = ["accelerate", "safetensors"] }
+ pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+ rusqlite = "0.43"
+ safetensors = "0.8"
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -2054,7 +2054,9 @@
+             } else {
+                 ScoringMode::ClosedSentence
+             },
+-            beam_width: if worker.is_pinyin_conditioned()
++            beam_width: if cfg!(target_arch = "x86_64") {
++                2
++            } else if worker.is_pinyin_conditioned()
+                 || worker.config().num_hidden_layers >= 20
+                 || raw_clone.len() > 28
+             {
+--- a/crates/neural/Cargo.toml
++++ b/crates/neural/Cargo.toml
+@@ -21,3 +21,7 @@
+ 
+ [dev-dependencies]
+ tempfile = { workspace = true }
++half = "2"
++
++[target.'cfg(target_arch = "aarch64")'.dependencies]
++mlx-rs = { workspace = true, features = ["metal", "metal-jit"] }
+--- a/crates/neural/src/lib.rs
++++ b/crates/neural/src/lib.rs
+@@ -194,7 +194,10 @@
+             if candidate.is_file()
+                 && let Some(path_str) = candidate.to_str()
+             {
++                #[cfg(target_arch = "aarch64")]
+                 let _ = mlx_rs::metal::set_metallib_path(path_str);
++                #[cfg(not(target_arch = "aarch64"))]
++                let _ = path_str;
+                 break;
+             }
+         }
+--- a/crates/neural/src/mlx_backend.rs
++++ b/crates/neural/src/mlx_backend.rs
+@@ -251,6 +251,15 @@
+             && let Some(scales) = raw.remove(&format!("{prefix}.scales"))
+             && let Some(biases) = raw.remove(&format!("{prefix}.biases"))
+         {
++            #[cfg(target_arch = "x86_64")]
++            if std::env::var("CHIME_CPU_DENSE").as_deref() != Ok("0") {
++                let dense = dequantize(&w, &scales, Some(&biases), DequantizeOptions {
++                    group_size: Some(qc.group_size), bits: Some(qc.bits), ..Default::default()
++                }).map_err(mlx_err)?;
++                let weight_t = transpose_2d(&dense)?;
++                eval([&weight_t]).map_err(mlx_err)?;
++                return Ok(Self::Dense { weight_t });
++            }
+             Ok(Self::Quantized {
+                 weight: w,
+                 scales,
+@@ -654,6 +663,7 @@
+         cfg: &ModelConfig,
+         mut raw: HashMap<String, Array>,
+     ) -> Result<Self, NeuralError> {
++        prepare_cpu_tensors(&mut raw)?;
+         let qcfg = cfg.quantization;
+         let embed_qcfg = qcfg.map(|qc| QuantizationConfig {
+             group_size: qc.embed_group_size.unwrap_or(qc.group_size),
+@@ -731,6 +741,7 @@
+             ))
+         })?;
+ 
++        prepare_cpu_tensors(&mut raw)?;
+         let act_dtype = self.final_norm.dtype();
+         let mut lora_layers = Vec::with_capacity(self.config.num_hidden_layers);
+         let mut to_eval: Vec<Array> = Vec::new();
+@@ -2252,6 +2263,7 @@
+                 st_path.display()
+             ))
+         })?;
++        prepare_cpu_tensors(&mut raw)?;
+         let qcfg = ecfg.quantization;
+         let fc = MlxLinear::load(&mut raw, "eagle.fc", qcfg)?;
+         let input_norm = take_tensor(&mut raw, "eagle.input_norm.weight")?;
+@@ -2517,3 +2529,15 @@
+ fn mlx_err(e: impl std::fmt::Display) -> NeuralError {
+     NeuralError::Safetensors(e.to_string())
+ }
++
++fn prepare_cpu_tensors(raw: &mut HashMap<String, Array>) -> Result<(), NeuralError> {
++    #[cfg(target_arch = "x86_64")]
++    for value in raw.values_mut() {
++        if matches!(value.dtype(), MlxDtype::Float16 | MlxDtype::Bfloat16) {
++            *value = value.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
++        }
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    let _ = raw;
++    Ok(())
++}
+--- a/crates/voice/Cargo.toml
++++ b/crates/voice/Cargo.toml
+@@ -18,3 +18,6 @@
+ 
+ [dev-dependencies]
+ tempfile = { workspace = true }
++
++[target.'cfg(target_arch = "aarch64")'.dependencies]
++mlx-rs = { workspace = true, features = ["metal", "metal-jit"] }
+--- a/crates/voice/src/model.rs
++++ b/crates/voice/src/model.rs
+@@ -1584,7 +1584,10 @@
+         if candidate.is_file()
+             && let Some(path_str) = candidate.to_str()
+         {
+-            let _ = mlx_rs::metal::set_metallib_path(path_str);
++            #[cfg(target_arch = "aarch64")]
++                let _ = mlx_rs::metal::set_metallib_path(path_str);
++                #[cfg(not(target_arch = "aarch64"))]
++                let _ = path_str;
+             break;
+         }
+     }
