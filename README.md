@@ -1,3 +1,5 @@
+> **此 fork 提供 Intel CPU 适配与独立更新通道。** 适用于 macOS 15+ Intel Mac；下载本仓库 [Intel Releases](https://github.com/lzq420241/chime/releases)，首次迁移请使用 Intel-Installer.zip。参见 [安装说明](intel/INSTALL.md) 与 [自动发布配置](intel/README.md)。应用更新仅接受本仓库签名的 x86_64 包。
+
 # Chime 拼音
 
 <p>
