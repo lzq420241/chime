@@ -109,4 +109,12 @@ text = text[:pos] + '''        #if arch(x86_64)
 text = text.replace('下载完成，正在校验 SHA-256 与 Apple Developer ID 签名…', '下载完成，正在校验更新包完整性与代码签名…')
 text = text.replace('安全拦截：Apple Developer ID 代码签名校验未通过。', '安全拦截：代码签名、版本或架构校验未通过。')
 path.write_text(text)
+settings = source / 'macos/Sources/ChimeIME/SettingsWindow.swift'
+settings_text = settings.read_text()
+old_title = '版本与自动更新（零遥测 · SHA-256 + Apple 公证校验）'
+assert settings_text.count(old_title) == 1, 'Review upstream update preferences before release'
+settings_text = settings_text.replace(old_title, 'Intel 版本与自动更新（lzq420241/chime · 签名校验）')
+settings_text = settings_text.replace('每 24 小时仅只读拉取静态版本号，零设备指纹与按键上传',
+                                      '每 24 小时检查 Intel Release，零设备指纹与按键上传')
+settings.write_text(settings_text)
 print('Applied Intel CPU port and signed fork update channel.')
