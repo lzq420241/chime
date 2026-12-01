@@ -42,6 +42,7 @@ func check(_ name: String, expected: Bool) {
             signature: Data(contentsOf: root.appendingPathComponent(name + ".sig")),
             tag: CommandLine.arguments[2])
         precondition(expected, "Accepted invalid fixture: " + name)
+        precondition(update.appManifest.version == update.version)
         precondition(!update.isNewer(than: update.version, revision: update.build_revision))
         precondition(update.isNewer(than: update.version, revision: update.build_revision - 1))
         precondition(IntelUpdateChannel.verifyApp(at: URL(fileURLWithPath: CommandLine.arguments[3]), update: update))
