@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from release_order import should_mark_latest
 
 repository = os.environ['GITHUB_REPOSITORY']
 tag = os.environ['RELEASE_TAG']
@@ -20,6 +21,8 @@ Intel revision: {provenance['revision']}
 Download **Intel-Installer.zip** for the first installation or migration from the old experimental build. Run `install-intel.command`; it reuses the verified 0.17.1 model, preserves backups, and enables the fork update channel.
 
 Subsequent app updates use **only lzq420241/chime Intel Releases**. The app verifies an embedded Ed25519 key, the ZIP SHA-256, x86_64 architecture, bundle version and codesign integrity. There is no ARM fallback. Update checks run daily; installation asks for confirmation. Models/voice/packs are pinned and do not follow upstream automatically.
+
+Starting with intel-v0.21.0-r2, clients resolve the public Release page directly, avoiding GitHub's anonymous REST API quota. If r1 currently reports an API-limit error, retry its Check for Updates after the quota resets to install this revision.
 
 The app is ad-hoc signed, not Apple notarized. CPU decoding and signed updater tests passed in CI; real macOS input-field interaction still needs user validation. See `provenance.json`, `model-probe.log`, `SHA256SUMS.txt`, and the patched source archive.
 '''
@@ -38,5 +41,7 @@ if not existing:
 else:
     gh('release', 'edit', tag, '--repo', repository, '--notes-file', 'release-notes.md')
 gh('release', 'upload', tag, '--repo', repository, '--clobber', *[str(p) for p in files.iterdir() if p.is_file()])
-gh('release', 'edit', tag, '--repo', repository, '--draft=false', '--latest')
+releases = json.loads(gh('api', f'repos/{repository}/releases?per_page=100'))
+latest = should_mark_latest(tag, releases)
+gh('release', 'edit', tag, '--repo', repository, '--draft=false', '--latest=' + str(latest).lower())
 print(f'Published https://github.com/{repository}/releases/tag/{tag}')

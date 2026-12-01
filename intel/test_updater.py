@@ -53,6 +53,21 @@ func check(_ name: String, expected: Bool) {
         precondition(!expected, "Rejected valid fixture: " + String(describing: error))
     }
 }
+let releaseTag = try IntelUpdateChannel.releaseTag(from:
+    URL(string: "https://github.com/lzq420241/chime/releases/tag/" + CommandLine.arguments[2])!)
+precondition(releaseTag == CommandLine.arguments[2])
+for value in [
+    "https://github.com/tyrchen/chime/releases/tag/" + CommandLine.arguments[2],
+    "https://example.com/lzq420241/chime/releases/tag/" + CommandLine.arguments[2],
+    "http://github.com/lzq420241/chime/releases/tag/" + CommandLine.arguments[2],
+    "https://github.com/lzq420241/chime/releases/tag/v0.21.0",
+    "https://github.com/lzq420241/chime/releases/tag/" + CommandLine.arguments[2] + "?other=1"
+] {
+    var accepted = false
+    do { _ = try IntelUpdateChannel.releaseTag(from: URL(string: value)!); accepted = true }
+    catch { }
+    precondition(!accepted, "Accepted an invalid release redirect: " + value)
+}
 ''' + checks + '\nprint("INTEL_UPDATER_TESTS_PASSED")\n'
     (tmp/'main.swift').write_text(main)
     subprocess.run(['swiftc','-module-cache-path',str(tmp/'module-cache'),'-o',str(tmp/'verify'),str(tmp/'Manifest.swift'),str(tmp/'IntelUpdateChannel.swift'),str(tmp/'main.swift')],check=True)

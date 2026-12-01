@@ -37,17 +37,15 @@ enum IntelUpdateChannel {
     static let publicKeyBase64 = "poFTK/ocRoSsqSb5LoBYba0pFXR8pmanFKKCq1yS4M4="
     static let channel = "lzq420241/chime:intel-cpu"
 
-    enum VerificationError: Error { case invalidRelease, invalidSignature, invalidManifest }
-
-    struct Release: Decodable {
-        let tag_name: String
-        let draft: Bool
-        let prerelease: Bool
-        let assets: [Asset]
-    }
-    struct Asset: Decodable {
-        let name: String
-        let browser_download_url: String
+    enum VerificationError: LocalizedError {
+        case invalidRelease, invalidSignature, invalidManifest
+        var errorDescription: String? {
+            switch self {
+            case .invalidRelease: return "发布源未提供有效的 Intel Release。"
+            case .invalidSignature: return "Intel 更新签名校验失败，已停止更新。"
+            case .invalidManifest: return "更新清单的版本、架构或下载地址不符合 Intel 通道。"
+            }
+        }
     }
 
     static func isReleaseTag(_ tag: String) -> Bool {
@@ -60,6 +58,17 @@ enum IntelUpdateChannel {
         return url.scheme == "https" && url.host == "github.com" && url.port == nil
             && url.user == nil && url.password == nil && url.query == nil && url.fragment == nil
             && url.path == "/\(repository)/releases/download/\(tag)/\(name)"
+    }
+
+    static func releaseTag(from url: URL) throws -> String {
+        let prefix = "/\(repository)/releases/tag/"
+        guard url.scheme == "https", url.host == "github.com", url.port == nil,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.path.hasPrefix(prefix)
+        else { throw VerificationError.invalidRelease }
+        let tag = String(url.path.dropFirst(prefix.count))
+        guard isReleaseTag(tag) else { throw VerificationError.invalidRelease }
+        return tag
     }
 
     static func verify(data: Data, signature: Data, tag: String) throws -> IntelSignedUpdate {
@@ -83,26 +92,31 @@ enum IntelUpdateChannel {
     }
 
     static func fetch(session: URLSession) async throws -> IntelSignedUpdate {
-        func get(_ url: URL) async throws -> Data {
+        func get(_ url: URL) async throws -> (Data, URL) {
             let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  data.count <= 8_000_000 else { throw VerificationError.invalidRelease }
-            return data
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard http.statusCode == 200 else {
+                throw NSError(domain: "ChimeIntelUpdater.HTTP", code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "\(url.host ?? "更新服务") 返回 HTTP \(http.statusCode)，请稍后重试。"])
+            }
+            guard data.count <= 8_000_000 else { throw VerificationError.invalidRelease }
+            return (data, http.url ?? url)
         }
-        let api = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=100")!
-        let releases = try JSONDecoder().decode([Release].self, from: await get(api))
-        let eligible = releases.filter { !$0.draft && !$0.prerelease && isReleaseTag($0.tag_name) }
-            .sorted { $0.tag_name.compare($1.tag_name, options: .numeric) == .orderedDescending }
-        guard let release = eligible.first else { throw VerificationError.invalidRelease }
+        // Resolve the public website redirect once, then pin both signed metadata assets to
+        // that exact tag. This avoids anonymous REST API quotas and latest/tag races.
+        let latest = URL(string: "https://github.com/\(repository)/releases/latest")!
+        let (_, releaseURL) = try await get(latest)
+        let tag = try releaseTag(from: releaseURL)
         func asset(_ name: String) throws -> URL {
-            guard let value = release.assets.first(where: { $0.name == name })?.browser_download_url,
-                  allowedURL(value, tag: release.tag_name, name: name), let url = URL(string: value)
+            let value = "https://github.com/\(repository)/releases/download/\(tag)/\(name)"
+            guard allowedURL(value, tag: tag, name: name), let url = URL(string: value)
             else { throw VerificationError.invalidRelease }
             return url
         }
-        let data = try await get(asset("intel-update.json"))
-        let signature = try await get(asset("intel-update.sig"))
-        return try verify(data: data, signature: signature, tag: release.tag_name)
+        let (data, _) = try await get(asset("intel-update.json"))
+        let (signature, _) = try await get(asset("intel-update.sig"))
+        return try verify(data: data, signature: signature, tag: tag)
     }
 
     static func verifyApp(at url: URL, update: IntelSignedUpdate) -> Bool {

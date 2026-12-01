@@ -13,6 +13,7 @@ export CMAKE_PREFIX_PATH="$(brew --prefix fmt)${CMAKE_PREFIX_PATH:+:$CMAKE_PREFI
 export CLANG_MODULE_CACHE_PATH="$BUILD_ROOT/swift-module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$BUILD_ROOT/swift-module-cache"
 test "$(uname -m)" = x86_64
+python3 "$INTEL_DIR/test_release_order.py"
 mkdir -p "$BUILD_ROOT" "$REPO_DIR/dist/intel"
 python3 "$INTEL_DIR/prepare_source.py" "$SOURCE"
 git clone --depth 1 --branch v0.32.2 https://github.com/ml-explore/mlx.git "$CHIME_MLX_SOURCE_DIR"

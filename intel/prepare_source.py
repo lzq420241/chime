@@ -52,7 +52,7 @@ wrap_method('public func refreshManifest(userInitiated: Bool) async {', '''     
         } catch {
             intelUpdate = nil
             availableAppUpdate = nil
-            statusMessage = "Intel 更新源不可用或签名校验失败，已停止更新；不会回退到 ARM 通道。"
+            statusMessage = "Intel 更新检查失败：\\(error.localizedDescription)"
         }''')
 wrap_method('public func installAvailableAppUpdate() {', '''        guard let manifest = availableAppUpdate, let update = intelUpdate,
               manifest.app_zip_sha256 == update.app_zip_sha256, !isUpdatingApp else { return }
