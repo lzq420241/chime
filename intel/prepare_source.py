@@ -15,6 +15,10 @@ cargo.write_text(cargo.read_text() + '\n[patch.crates-io]\nmlx-sys = { path = ".
 shutil.copytree(here / 'vendor/mlx-sys', source.parent / 'vendor/mlx-sys', dirs_exist_ok=True)
 for name, target in [('half_test.rs', 'crates/neural/tests/intel_half.rs'),
                      ('model_probe.rs', 'crates/neural/examples/intel_probe.rs'),
+                     ('engine_probe.rs', 'crates/core/examples/intel_engine_probe.rs'),
+                     ('timing_tests.rs', 'crates/core/src/intel_timing_tests.rs'),
+                     ('worker_tests.rs', 'crates/neural/src/intel_worker_tests.rs'),
+                     ('IntelAsyncTiming.swift', 'macos/Sources/ChimeIME/IntelAsyncTiming.swift'),
                      ('IntelUpdateChannel.swift', 'macos/Sources/ChimeIME/IntelUpdateChannel.swift')]:
     (source / target).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(here / name, source / target)

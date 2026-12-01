@@ -9,9 +9,160 @@
  pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
  rusqlite = "0.43"
  safetensors = "0.8"
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index ce5eb2d..0b2e2b6 100644
 --- a/crates/core/src/lib.rs
 +++ b/crates/core/src/lib.rs
-@@ -2054,7 +2054,9 @@
+@@ -196,6 +196,8 @@ struct InputSession {
+     punctuation: PunctuationState,
+     all_candidates: Vec<Candidate>,
+     selected_global_idx: usize,
++    /// CPU results may reorder only until the user starts selecting this generation.
++    candidate_order_locked: bool,
+     grid_expanded: bool,
+     ghost_suggestion: Option<String>,
+     ghost_dismissed: bool,
+@@ -229,6 +231,7 @@ impl InputSession {
+             punctuation: PunctuationState::default(),
+             all_candidates: Vec::new(),
+             selected_global_idx: 0,
++            candidate_order_locked: false,
+             grid_expanded: false,
+             ghost_suggestion: None,
+             ghost_dismissed: false,
+@@ -269,6 +272,7 @@ impl InputSession {
+         self.raw_buffer.clear();
+         self.all_candidates.clear();
+         self.selected_global_idx = 0;
++        self.candidate_order_locked = false;
+         self.grid_expanded = false;
+         self.typo_rollback_prev_idx = None;
+         self.decode_cache.clear();
+@@ -470,6 +474,10 @@ impl ChimeEngine {
+             if let Some(n_dir) = chosen_neural
+                 && let Ok(worker) = AsyncRerankHandle::spawn_from_dir_with_loras(&n_dir, lora_specs)
+             {
++                // GPU midpoint guidance issues many 5 ms synchronous prefix jobs.
++                // On CPU those jobs outlive the wait and starve the final beam request.
++                // Keep Stage 1 lexical; the separate async beam still uses full context.
++                #[cfg(not(target_arch = "x86_64"))]
+                 self.decoder
+                     .set_reranker(Some(Box::new(MidpointPrefixAdapter {
+                         worker: worker.clone(),
+@@ -1227,18 +1235,38 @@ impl ChimeEngine {
+                 worker.drain_ghost_results(),
+             )
+         };
++        self.apply_async_results(session_id, results, route_a_results, ghost_results)
++    }
++
++    fn apply_async_results(
++        &mut self,
++        session_id: u64,
++        results: Vec<chime_neural::RerankResult>,
++        route_a_results: Vec<chime_neural::RouteAResult>,
++        ghost_results: Vec<chime_neural::GhostResult>,
++    ) -> Option<EngineResponse> {
+         if results.is_empty() && route_a_results.is_empty() && ghost_results.is_empty() {
+             return None;
+         }
+ 
+         let mut updated_for_target = false;
+-        let freeze_ms = self.config.anti_jitter_ms;
++        // CPU inference routinely exceeds the GPU's 60/150 ms windows. Publish late
++        // results only through the UI poll, while the same unselected generation is live.
++        let freeze_ms = if cfg!(target_arch = "x86_64") {
++            u64::MAX
++        } else {
++            self.config.anti_jitter_ms
++        };
+         for res in results {
+             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == res.session_id) else {
+                 continue;
+             };
+             // Drop stale reranks from earlier keystrokes!
+-            if sess.generation_id != res.generation_id || sess.all_candidates.is_empty() {
++            if sess.generation_id != res.generation_id
++                || sess.all_candidates.is_empty()
++                || (cfg!(target_arch = "x86_64")
++                    && (res.session_id != session_id || sess.candidate_order_locked))
++            {
+                 continue;
+             }
+             let mut displayed = sess.all_candidates.clone();
+@@ -1304,6 +1332,8 @@ impl ChimeEngine {
+             if self.sessions[pos].generation_id != ra.generation_id
+                 || self.sessions[pos].all_candidates.is_empty()
+                 || ra.candidates.is_empty()
++                || (cfg!(target_arch = "x86_64")
++                    && (ra.session_id != session_id || self.sessions[pos].candidate_order_locked))
+             {
+                 continue;
+             }
+@@ -1322,9 +1352,8 @@ impl ChimeEngine {
+                 &displayed,
+                 ra.candidates,
+             );
+-            // Allow Route A to seamlessly upgrade candidate #1 within 150ms of the keystroke
+-            // (typical GPU beam decode takes 15-80ms); only freeze #1 if heavy GPU contention
+-            // delayed the reply beyond that point so the user never mis-commits.
++            // GPU retains its 150 ms freeze. CPU uses interaction/generation guards
++            // instead: slow context-aware inference must still be allowed to improve #1.
+             self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
+                 &displayed,
+                 merged,
+@@ -1371,7 +1400,9 @@ impl ChimeEngine {
+         event: KeyEvent,
+         now_epoch_secs: u64,
+     ) -> EngineResponse {
+-        // Opportunistically drain any finished Stage-2 rerank before handling the new key!
++        // CPU results must be displayed by the UI poll before a key can select them.
++        // Draining here could silently change #1 immediately before Space/number commits.
++        #[cfg(not(target_arch = "x86_64"))]
+         let _ = self.poll_async_rerank(session_id);
+ 
+         if event.secure_input || event.has_command_or_ctrl {
+@@ -1612,6 +1643,9 @@ impl ChimeEngine {
+         let total = self.sessions[idx].all_candidates.len();
+         let page_size = self.effective_page_size(idx);
+         let grid = self.sessions[idx].grid_expanded;
++        // Lock the entire ordering, including page indices, once selection begins.
++        // Ordinary typing/backspace recomputes and unlocks the next generation below.
++        self.sessions[idx].candidate_order_locked = true;
+ 
+         match event.key_code {
+             // Space -> commit highlighted candidate
+@@ -1855,6 +1889,7 @@ impl ChimeEngine {
+     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
+         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
+         self.sessions[idx].selected_global_idx = 0;
++        self.sessions[idx].candidate_order_locked = false;
+         self.sessions[idx].grid_expanded = false;
+         self.sessions[idx].ghost_suggestion = None;
+         self.sessions[idx].ghost_dismissed = false;
+@@ -2047,13 +2082,14 @@ impl ChimeEngine {
+         // Never block the main thread waiting on an already-busy Metal GPU worker during fast
+         // typing bursts; use a tight 5 ms frame-0 sync budget on longer strings so Stage-1 renders
+         // instantaneously and Route A swaps in asynchronously ~10 ms later.
+-        let sync_budget = if is_mid_syllable_partial || worker.is_busy() {
+-            Duration::ZERO
+-        } else if raw_clone.len() >= 6 {
+-            Duration::from_millis(5)
+-        } else {
+-            Duration::from_millis(10)
+-        };
++        let sync_budget =
++            if cfg!(target_arch = "x86_64") || is_mid_syllable_partial || worker.is_busy() {
++                Duration::ZERO
++            } else if raw_clone.len() >= 6 {
++                Duration::from_millis(5)
++            } else {
++                Duration::from_millis(10)
++            };
+ 
+         let req = RouteADecodeRequest {
+             app_bundle_id: app_bundle_id.to_string(),
+@@ -2067,7 +2103,9 @@ impl ChimeEngine {
              } else {
                  ScoringMode::ClosedSentence
              },
@@ -22,6 +173,60 @@
                  || worker.config().num_hidden_layers >= 20
                  || raw_clone.len() > 28
              {
+@@ -2260,7 +2298,14 @@ impl ChimeEngine {
+                     scoring_mode: ScoringMode::OpenContextual,
+                     dispatched_at: Instant::now(),
+                 };
+-                if let Some(bonuses) = worker.submit_with_budget(job, Duration::from_millis(25)) {
++                if let Some(bonuses) = worker.submit_with_budget(
++                    job,
++                    if cfg!(target_arch = "x86_64") {
++                        Duration::ZERO
++                    } else {
++                        Duration::from_millis(25)
++                    },
++                ) {
+                     let mut reranked: Vec<Candidate> = sc_indices
+                         .iter()
+                         .zip(bonuses)
+@@ -2390,7 +2435,14 @@ impl ChimeEngine {
+             },
+             dispatched_at: Instant::now(),
+         };
+-        let Some(bonuses) = worker.submit_with_budget(job, Duration::from_millis(35)) else {
++        let Some(bonuses) = worker.submit_with_budget(
++            job,
++            if cfg!(target_arch = "x86_64") {
++                Duration::ZERO
++            } else {
++                Duration::from_millis(35)
++            },
++        ) else {
+             return reassemble(all_full, middle_partial, raw_fallback);
+         };
+         let env_before = scored_indices
+@@ -3063,11 +3115,13 @@ enum RouteADispatch {
+     NotEligible,
+ }
+ 
++#[cfg(not(target_arch = "x86_64"))]
+ #[derive(Debug)]
+ struct MidpointPrefixAdapter {
+     worker: AsyncRerankHandle,
+ }
+ 
++#[cfg(not(target_arch = "x86_64"))]
+ impl chime_decoder::NeuralReranker for MidpointPrefixAdapter {
+     fn score_batch(
+         &self,
+@@ -4728,3 +4782,7 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(all(test, target_arch = "x86_64"))]
++#[path = "intel_timing_tests.rs"]
++mod intel_timing_tests;
 --- a/crates/neural/Cargo.toml
 +++ b/crates/neural/Cargo.toml
 @@ -21,3 +21,7 @@
@@ -126,3 +331,214 @@
              break;
          }
      }
+diff --git a/crates/neural/src/worker.rs b/crates/neural/src/worker.rs
+index c12abc3..092ca91 100644
+--- a/crates/neural/src/worker.rs
++++ b/crates/neural/src/worker.rs
+@@ -174,6 +174,9 @@ pub struct AsyncRerankHandle {
+     has_neural_ghost: bool,
+     tier2_active: Arc<AtomicBool>,
+     worker_busy: Arc<AtomicBool>,
++    // Last field: close this handle's sender before joining the last CPU actor.
++    #[cfg(target_arch = "x86_64")]
++    _worker_thread: Arc<CpuWorkerThread>,
+ }
+ 
+ impl AsyncRerankHandle {
+@@ -210,7 +213,7 @@ impl AsyncRerankHandle {
+         let worker_busy = Arc::new(AtomicBool::new(false));
+         let busy_flag = Arc::clone(&worker_busy);
+ 
+-        std::thread::spawn(move || {
++        let _worker_thread = std::thread::spawn(move || {
+             let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
+                 Ok(r) => {
+                     let _ = init_tx.send(Ok((
+@@ -264,11 +267,15 @@ impl AsyncRerankHandle {
+                 };
+                 busy_flag.store(true, Ordering::Release);
+                 let _busy_guard = BusyGuard(&busy_flag);
++                #[cfg(target_arch = "x86_64")]
++                let cmd = coalesce_cpu_typing(cmd, &cmd_rx, &mut pending_cmd);
+                 let step_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                     match cmd {
+                         ActorCmd::Async(mut job) => {
+                             // Coalesce burst async keystrokes to the newest queued job!
+-                            while let Ok(ActorCmd::Async(newer)) = cmd_rx.try_recv() {
++                            while !cfg!(target_arch = "x86_64")
++                                && let Ok(ActorCmd::Async(newer)) = cmd_rx.try_recv()
++                            {
+                                 job = newer;
+                             }
+                             let bonuses = reranker.score_candidates_with_scoring_mode(
+@@ -294,7 +301,9 @@ impl AsyncRerankHandle {
+                             // are already queued, skip superseded jobs so the Metal GPU thread
+                             // never builds a FIFO backlog that causes the final keystroke to miss
+                             // its frame budget!
+-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
++                            while !cfg!(target_arch = "x86_64")
++                                && let Ok(next_cmd) = cmd_rx.try_recv()
++                            {
+                                 match next_cmd {
+                                     ActorCmd::TimedOrAsync {
+                                         job: newer_job,
+@@ -492,9 +501,11 @@ impl AsyncRerankHandle {
+                             mut req,
+                             mut sync_reply_tx,
+                         } => {
+-                            // Coalesce rapid keystrokes so burst typing NEVER queues stale Route A
+-                            // GPU passes behind earlier keystrokes!
+-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
++                            // CPU coalesces all typing command types before dispatch above.
++                            // GPU retains its immediate Route A queue coalescing.
++                            while !cfg!(target_arch = "x86_64")
++                                && let Ok(next_cmd) = cmd_rx.try_recv()
++                            {
+                                 match next_cmd {
+                                     ActorCmd::RouteATimedOrAsync {
+                                         session_id: next_session,
+@@ -680,6 +691,9 @@ impl AsyncRerankHandle {
+             }
+         });
+ 
++        #[cfg(target_arch = "x86_64")]
++        let worker_thread = Arc::new(CpuWorkerThread(Some(_worker_thread)));
++
+         let (config, lora_count, has_constrained_decoder, has_neural_ghost) = init_rx
+             .recv()
+             .map_err(|e| NeuralError::Safetensors(format!("worker init channel closed: {e}")))??;
+@@ -695,6 +709,8 @@ impl AsyncRerankHandle {
+             has_neural_ghost,
+             tier2_active,
+             worker_busy,
++            #[cfg(target_arch = "x86_64")]
++            _worker_thread: worker_thread,
+         })
+     }
+ 
+@@ -1063,3 +1079,52 @@ fn run_route_a_tier1_only(
+     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
+     out
+ }
++
++// Debounce across BOTH rerank and beam commands. Processing prefixes or running a
++// beam inline while draining a rerank queue otherwise wastes seconds on an Intel CPU.
++#[cfg(target_arch = "x86_64")]
++fn coalesce_cpu_typing(
++    mut cmd: ActorCmd,
++    rx: &Receiver<ActorCmd>,
++    pending: &mut Option<ActorCmd>,
++) -> ActorCmd {
++    if !matches!(
++        cmd,
++        ActorCmd::Async(_) | ActorCmd::TimedOrAsync { .. } | ActorCmd::RouteATimedOrAsync { .. }
++    ) {
++        return cmd;
++    }
++    while let Ok(next) = rx.recv_timeout(Duration::from_millis(90)) {
++        match next {
++            ActorCmd::Async(_)
++            | ActorCmd::TimedOrAsync { .. }
++            | ActorCmd::RouteATimedOrAsync { .. } => cmd = next,
++            // Ghosts are expendable while real typing is pending.
++            ActorCmd::Ghost(_) => {}
++            other => {
++                *pending = Some(other);
++                break;
++            }
++        }
++    }
++    cmd
++}
++
++#[cfg(all(test, target_arch = "x86_64"))]
++#[path = "intel_worker_tests.rs"]
++mod intel_worker_tests;
++
++// Detached actors can still free CPU tensors while MLX's global allocator is being
++// destroyed at process exit. The last handle closes the queue first, then joins.
++#[cfg(target_arch = "x86_64")]
++#[derive(Debug)]
++struct CpuWorkerThread(Option<std::thread::JoinHandle<()>>);
++
++#[cfg(target_arch = "x86_64")]
++impl Drop for CpuWorkerThread {
++    fn drop(&mut self) {
++        if let Some(thread) = self.0.take() {
++            let _ = thread.join();
++        }
++    }
++}
+diff --git a/macos/Sources/ChimeIME/ChimeBridge.swift b/macos/Sources/ChimeIME/ChimeBridge.swift
+index 728e070..a9a957a 100644
+--- a/macos/Sources/ChimeIME/ChimeBridge.swift
++++ b/macos/Sources/ChimeIME/ChimeBridge.swift
+@@ -1034,6 +1034,9 @@ public final class ChimeEngineBridge {
+     }
+ 
+     public func reset(controllerKey: ObjectIdentifier) {
++        #if arch(x86_64)
++        pollTasks.removeValue(forKey: controllerKey)?.cancel()
++        #endif
+         CandidatePanel.shared.hide()
+         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
+         chime_reset_session(handle, slot.sessionId)
+@@ -1251,6 +1254,9 @@ public final class ChimeEngineBridge {
+             secureInput
+         )
+         let resp = decodeAndFree(rawPtr)
++        #if arch(x86_64)
++        pollTasks.removeValue(forKey: controllerKey)?.cancel()
++        #endif
+         inlineEnglishModeGlobal = resp.inline_english_mode
+         syncMenuBarEnBadge()
+         if !resp.candidates.isEmpty || (!resp.committed_text.isEmpty && resp.ghost_text.isEmpty) {
+@@ -1265,9 +1271,16 @@ public final class ChimeEngineBridge {
+         }
+         let rawPtr = chime_select_candidate(handle, slot.sessionId, index)
+         let resp = decodeAndFree(rawPtr)
++        #if arch(x86_64)
++        pollTasks.removeValue(forKey: controllerKey)?.cancel()
++        if !resp.candidates.isEmpty || (!resp.committed_text.isEmpty && resp.ghost_text.isEmpty) {
++            scheduleAsyncRerankPoll(controllerKey: controllerKey, sessionId: slot.sessionId)
++        }
++        #else
+         if !resp.committed_text.isEmpty && resp.ghost_text.isEmpty {
+             scheduleAsyncRerankPoll(controllerKey: controllerKey, sessionId: slot.sessionId)
+         }
++        #endif
+         return resp
+     }
+ 
+@@ -1381,12 +1394,20 @@ public final class ChimeEngineBridge {
+     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {
+         pollTasks[controllerKey]?.cancel()
+         pollTasks[controllerKey] = Task { @MainActor [weak self] in
+-            for delayMs in [12, 20, 32, 55, 90] {
++            #if arch(x86_64)
++            let delays = IntelAsyncTiming.pollDelaysMs
++            #else
++            let delays = [12, 20, 32, 55, 90]
++            #endif
++            for delayMs in delays {
+                 try? await Task.sleep(for: .milliseconds(delayMs))
+                 if Task.isCancelled { return }
+                 guard let self, let handle = self.handle, let slot = self.slots[controllerKey], slot.sessionId == sessionId else {
+                     return
+                 }
++                #if arch(x86_64)
++                guard self.activeControllerKey == controllerKey else { return }
++                #endif
+                 if let rawPtr = chime_poll_async_rerank(handle, sessionId) {
+                     let updated = self.decodeAndFree(rawPtr)
+                     if !updated.candidates.isEmpty || !updated.ghost_text.isEmpty {
+@@ -1396,7 +1417,9 @@ public final class ChimeEngineBridge {
+                             preservePosition: true
+                         )
+                     }
++                    #if !arch(x86_64)
+                     return
++                    #endif
+                 }
+             }
+         }
