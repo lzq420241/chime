@@ -1,0 +1,130 @@
+name: Sync upstream and release Intel Chime
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream stable tag, blank = latest (e.g. v0.21.0)'
+        type: string
+        default: ''
+      revision:
+        description: 'Intel build revision; increase to rebuild the same upstream version'
+        type: string
+        default: '1'
+  push:
+    branches: [main]
+    paths: ['intel/**', '.github/workflows/intel-release.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intel-release
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'lzq420241/chime'
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.discover.outputs.build_needed }}
+      sha: ${{ steps.discover.outputs.upstream_sha }}
+      tag: ${{ steps.discover.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve newest stable upstream release
+        id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+          BUILD_REVISION: ${{ inputs.revision || '1' }}
+        run: python3 intel/discover_release.py
+      - uses: actions/upload-artifact@v4
+        if: steps.discover.outputs.build_needed == 'true'
+        with:
+          name: intel-release-metadata
+          path: release-metadata.json
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tyrchen/chime
+          ref: ${{ needs.discover.outputs.sha }}
+          path: .intel-build/chime-main
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel-release-metadata
+      - name: Install native dependencies and Rust
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install cmake fmt openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal
+          xcodebuild -version
+          swift --version
+      - name: Build, verify real-model decoding and test signed updater
+        run: bash intel/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-release-files
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/intel/*.zip
+            dist/intel/*.tar.gz
+            dist/intel/intel-update.json
+            dist/intel/provenance.json
+            dist/intel/model-probe.log
+
+  publish:
+    needs: [discover, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel-release-files
+          path: release-files
+      - name: Sign Intel update metadata and verify pinned public key
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.CHIME_INTEL_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$UPDATE_SIGNING_KEY"
+          umask 077
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$UPDATE_SIGNING_KEY" > "$KEY_FILE"
+          openssl pkey -in "$KEY_FILE" -pubout -outform DER -out /tmp/update-public.der
+          python3 -c 'import base64,pathlib; assert base64.b64encode(pathlib.Path("/tmp/update-public.der").read_bytes()[-32:]).decode() == pathlib.Path("intel/update-public-key.txt").read_text().strip(), "Signing key does not match embedded updater key"'
+          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in release-files/intel-update.json -out release-files/intel-update.sig
+          openssl pkey -in "$KEY_FILE" -pubout -out /tmp/update-public.pem
+          openssl pkeyutl -verify -pubin -inkey /tmp/update-public.pem -rawin -in release-files/intel-update.json -sigfile release-files/intel-update.sig
+          cd release-files
+          sha256sum *.zip *.tar.gz *.json *.sig *.log > SHA256SUMS.txt
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.discover.outputs.tag }}
+          AUTOMATION_COMMIT: ${{ github.sha }}
+        run: python3 intel/publish.py
