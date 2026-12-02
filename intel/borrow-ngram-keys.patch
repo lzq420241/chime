@@ -1,0 +1,90 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -206,6 +206,7 @@
+  "cedarwood",
+  "chime-phonetics",
+  "encoding_rs",
++ "hashbrown 0.16.1",
+  "memmap2",
+  "pinyin",
+  "rusqlite",
+--- a/crates/lexicon/Cargo.toml
++++ b/crates/lexicon/Cargo.toml
+@@ -13,6 +13,7 @@
+ cedarwood = { workspace = true }
+ chime-phonetics = { workspace = true }
+ encoding_rs = { workspace = true }
++hashbrown = "0.16"
+ memmap2 = { workspace = true }
+ pinyin = { workspace = true }
+ rusqlite = { workspace = true }
+--- a/crates/lexicon/src/lib.rs
++++ b/crates/lexicon/src/lib.rs
+@@ -11,11 +11,31 @@
+ pub mod poetry;
+ pub mod user_store;
+ 
+-use std::{collections::HashMap, path::Path};
++use std::{collections::HashMap, hash::RandomState, path::Path};
+ 
+ use chime_phonetics::{SyllableId, canonical_syllable, extract_initial_head, lookup_syllable};
+ use smallvec::SmallVec;
+ use thiserror::Error;
++
++type NgramMap<K> = hashbrown::HashMap<K, f32, RandomState>;
++
++#[derive(Hash)]
++struct Bigram<'a>(&'a str, &'a str);
++
++impl hashbrown::Equivalent<(String, String)> for Bigram<'_> {
++    fn equivalent(&self, key: &(String, String)) -> bool {
++        (self.0, self.1) == (key.0.as_str(), key.1.as_str())
++    }
++}
++
++#[derive(Hash)]
++struct Trigram<'a>(&'a str, &'a str, &'a str);
++
++impl hashbrown::Equivalent<(String, String, String)> for Trigram<'_> {
++    fn equivalent(&self, key: &(String, String, String)) -> bool {
++        (self.0, self.1, self.2) == (key.0.as_str(), key.1.as_str(), key.2.as_str())
++    }
++}
+ 
+ pub use crate::{
+     base_builder::{annotate_chinese_word, build_comprehensive_lexicon},
+@@ -90,8 +110,8 @@
+     pub(crate) exact_map: HashMap<SmallVec<[SyllableId; 4]>, Vec<WordEntry>>,
+     pub(crate) skeleton_map: HashMap<String, Vec<WordEntry>>,
+     pub(crate) english_casing: HashMap<String, WordEntry>,
+-    pub(crate) bigram_boosts: HashMap<(String, String), f32>,
+-    pub(crate) trigram_boosts: HashMap<(String, String, String), f32>,
++    pub(crate) bigram_boosts: NgramMap<(String, String)>,
++    pub(crate) trigram_boosts: NgramMap<(String, String, String)>,
+     pub(crate) continuations: HashMap<String, String>,
+ }
+ 
+@@ -750,10 +770,7 @@
+     /// Returns the strongest contextual bigram transition bonus across overlay and `mmap` layers.
+     #[must_use]
+     pub fn bigram_bonus(&self, prev: &str, next: &str) -> f32 {
+-        if let Some(&b) = self
+-            .bigram_boosts
+-            .get(&(prev.to_string(), next.to_string()))
+-        {
++        if let Some(&b) = self.bigram_boosts.get(&Bigram(prev, next)) {
+             return b;
+         }
+         for layer in &self.compiled_layers {
+@@ -768,10 +785,7 @@
+     /// Returns the strongest contextual trigram transition bonus across overlay and `mmap` layers.
+     #[must_use]
+     pub fn trigram_bonus(&self, prev2: &str, prev1: &str, next: &str) -> f32 {
+-        if let Some(&b) =
+-            self.trigram_boosts
+-                .get(&(prev2.to_string(), prev1.to_string(), next.to_string()))
+-        {
++        if let Some(&b) = self.trigram_boosts.get(&Trigram(prev2, prev1, next)) {
+             return b;
+         }
+         for layer in &self.compiled_layers {
