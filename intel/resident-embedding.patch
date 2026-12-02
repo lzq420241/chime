@@ -1,0 +1,28 @@
+--- a/crates/neural/src/mlx_backend.rs
++++ b/crates/neural/src/mlx_backend.rs
+@@ -436,6 +436,25 @@
+             && let Some(scales) = raw.remove(&format!("{prefix}.scales"))
+             && let Some(biases) = raw.remove(&format!("{prefix}.biases"))
+         {
++            #[cfg(target_arch = "x86_64")]
++            if std::env::var("CHIME_CPU_DENSE").as_deref() != Ok("0")
++                && std::env::var("CHIME_CPU_DENSE_EMBEDDING").as_deref() != Ok("0")
++            {
++                // A tied output projection reuses this same resident array.
++                let embedding = dequantize(
++                    &w,
++                    &scales,
++                    Some(&biases),
++                    DequantizeOptions {
++                        group_size: Some(qc.group_size),
++                        bits: Some(qc.bits),
++                        ..Default::default()
++                    },
++                )
++                .map_err(mlx_err)?;
++                eval([&embedding]).map_err(mlx_err)?;
++                return Ok(Self::Dense(embedding));
++            }
+             Ok(Self::Quantized {
+                 weight: w,
+                 scales,

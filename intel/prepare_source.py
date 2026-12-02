@@ -7,10 +7,14 @@ import sys
 
 here = Path(__file__).resolve().parent
 source = Path(sys.argv[1]).resolve()
-subprocess.run(['git', 'apply', '--check', str(here / 'compat.patch')], cwd=source, check=True)
-subprocess.run(['git', 'apply', str(here / 'compat.patch')], cwd=source, check=True)
-subprocess.run(['git', 'apply', '--check', str(here / 'candidate-progress.patch')], cwd=source, check=True)
-subprocess.run(['git', 'apply', str(here / 'candidate-progress.patch')], cwd=source, check=True)
+patches = (
+    'compat.patch',
+    'candidate-progress.patch',
+    'resident-embedding.patch',
+)
+for patch in patches:
+    subprocess.run(['git', 'apply', '--check', str(here / patch)], cwd=source, check=True)
+    subprocess.run(['git', 'apply', str(here / patch)], cwd=source, check=True)
 cargo = source / 'Cargo.toml'
 assert '[patch.crates-io]' not in cargo.read_text(), 'Review upstream dependency patches first'
 cargo.write_text(cargo.read_text() + '\n[patch.crates-io]\nmlx-sys = { path = "../vendor/mlx-sys" }\n')
