@@ -1,0 +1,47 @@
+--- a/crates/neural/src/worker.rs
++++ b/crates/neural/src/worker.rs
+@@ -1138,17 +1138,17 @@
+     rx: &Receiver<ActorCmd>,
+     pending: &mut Option<ActorCmd>,
+ ) -> ActorCmd {
+-    if !matches!(
+-        cmd,
+-        ActorCmd::Async(_) | ActorCmd::TimedOrAsync { .. } | ActorCmd::RouteATimedOrAsync { .. }
+-    ) {
++    let Some(mut deadline) = cpu_typing_deadline(&cmd) else {
+         return cmd;
+-    }
+-    while let Ok(next) = rx.recv_timeout(Duration::from_millis(200)) {
++    };
++    while let Ok(next) = rx.recv_deadline(deadline) {
+         match next {
+             ActorCmd::Async(_)
+             | ActorCmd::TimedOrAsync { .. }
+-            | ActorCmd::RouteATimedOrAsync { .. } => cmd = next,
++            | ActorCmd::RouteATimedOrAsync { .. } => {
++                deadline = cpu_typing_deadline(&next).expect("typing command has a deadline");
++                cmd = next;
++            }
+             // Ghosts are expendable while real typing is pending.
+             ActorCmd::Ghost(_) => {}
+             other => {
+@@ -1160,6 +1160,19 @@
+     cmd
+ }
+ 
++// Measure the pause from dispatch. Queueing behind a cancelled prefix, or
++// receiving a lower-priority ghost, must not add another full debounce.
++#[cfg(target_arch = "x86_64")]
++fn cpu_typing_deadline(cmd: &ActorCmd) -> Option<Instant> {
++    const TYPING_QUIET: Duration = Duration::from_millis(55);
++    let dispatched_at = match cmd {
++        ActorCmd::Async(job) | ActorCmd::TimedOrAsync { job, .. } => job.dispatched_at,
++        ActorCmd::RouteATimedOrAsync { dispatched_at, .. } => *dispatched_at,
++        _ => return None,
++    };
++    Some(dispatched_at + TYPING_QUIET)
++}
++
+ #[cfg(all(test, target_arch = "x86_64"))]
+ #[path = "intel_worker_tests.rs"]
+ mod intel_worker_tests;

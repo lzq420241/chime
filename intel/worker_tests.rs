@@ -109,3 +109,33 @@ fn intel_cpu_beam_cancellation_observes_new_work_only_on_actor_thread() {
     assert!(!cpu_request_superseded());
     CPU_COMMAND_QUEUE.with(|slot| *slot.borrow_mut() = None);
 }
+
+#[test]
+fn intel_cpu_debounce_uses_latest_dispatch_deadline() {
+    let now = Instant::now();
+    let mut old = rerank(1);
+    if let ActorCmd::Async(job) = &mut old {
+        job.dispatched_at = now - Duration::from_secs(1);
+    }
+    let mut fresh = beam(2);
+    if let ActorCmd::RouteATimedOrAsync { dispatched_at, .. } = &mut fresh {
+        *dispatched_at = now;
+    }
+    assert_eq!(
+        cpu_typing_deadline(&fresh).unwrap() - cpu_typing_deadline(&old).unwrap(),
+        Duration::from_secs(1)
+    );
+
+    let (tx, rx) = flume::bounded(2);
+    tx.send(ActorCmd::Ghost(GhostJob {
+        session_id: 1,
+        generation_id: 1,
+        left_context: String::new(),
+        enable_eagle: false,
+        enable_smart_punct: false,
+    })).unwrap();
+    tx.send(fresh).unwrap();
+    let latest = coalesce_cpu_typing(old, &rx, &mut None);
+    assert!(matches!(latest, ActorCmd::RouteATimedOrAsync { generation_id: 2, .. }));
+    assert!(Instant::now() >= now + Duration::from_millis(55));
+}
