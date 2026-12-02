@@ -13,6 +13,7 @@ patches = (
     'resident-embedding.patch',
     'typing-deadline.patch',
     'borrow-ngram-keys.patch',
+    'candidate-ready-event.patch',
 )
 for patch in patches:
     subprocess.run(['git', 'apply', '--check', str(here / patch)], cwd=source, check=True)

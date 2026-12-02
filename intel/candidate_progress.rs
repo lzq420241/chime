@@ -2,19 +2,22 @@
 use std::sync::Mutex;
 
 #[derive(Debug, Default)]
-pub(super) struct CandidateProgress(Mutex<Option<(u64, u64)>>);
+pub(super) struct CandidateProgress {
+    current: Mutex<Option<(u64, u64)>>,
+    ready_callback: Mutex<Option<extern "C" fn(u64, u64)>>,
+}
 
 impl CandidateProgress {
     pub(super) fn begin(&self, session: u64, generation: u64) {
         *self
-            .0
+            .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((session, generation));
     }
 
     pub(super) fn pending(&self, session: u64, generation: u64) -> bool {
         *self
-            .0
+            .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             == Some((session, generation))
@@ -22,11 +25,30 @@ impl CandidateProgress {
 
     pub(super) fn finish(&self, session: u64, generation: u64) {
         let mut current = self
-            .0
+            .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current == Some((session, generation)) {
             *current = None;
+            drop(current);
+            self.notify_ready(session, generation);
+        }
+    }
+
+    pub(super) fn set_ready_callback(&self, callback: Option<extern "C" fn(u64, u64)>) {
+        *self
+            .ready_callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = callback;
+    }
+
+    pub(super) fn notify_ready(&self, session: u64, generation: u64) {
+        let callback = *self
+            .ready_callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(callback) = callback {
+            callback(session, generation);
         }
     }
 
@@ -96,5 +118,32 @@ mod tests {
         assert!(progress.pending(1, 8));
         drop(progress.guard(Some((1, 8))));
         assert!(!progress.pending(1, 8));
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn intel_cpu_ready_callback_receives_only_current_completion() {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn ready(session: u64, generation: u64) {
+            SEEN.store(session * 100 + generation, Ordering::Relaxed);
+        }
+
+        let progress = CandidateProgress::default();
+        progress.set_ready_callback(Some(ready));
+        progress.begin(2, 3);
+        progress.begin(2, 4);
+        progress.finish(2, 3);
+        assert_eq!(SEEN.load(Ordering::Relaxed), 0);
+        progress.finish(2, 4);
+        assert_eq!(SEEN.load(Ordering::Relaxed), 204);
+        progress.set_ready_callback(None);
+        progress.begin(2, 5);
+        progress.finish(2, 5);
+        assert_eq!(SEEN.load(Ordering::Relaxed), 204);
     }
 }

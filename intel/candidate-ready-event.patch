@@ -1,0 +1,229 @@
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -309,6 +309,8 @@
+     user_store: UserStore,
+     decoder: LatticeDecoder,
+     async_reranker: Option<AsyncRerankHandle>,
++    #[cfg(target_arch = "x86_64")]
++    candidate_ready_callback: Option<extern "C" fn(u64, u64)>,
+     installed_packs_count: usize,
+     installed_packs_meta: Vec<InstalledPackSummary>,
+     inline_english_mode: bool,
+@@ -342,6 +344,8 @@
+             user_store: UserStore::new(),
+             decoder: LatticeDecoder::new(),
+             async_reranker: None,
++            #[cfg(target_arch = "x86_64")]
++            candidate_ready_callback: None,
+             installed_packs_count: 0,
+             installed_packs_meta: Vec::new(),
+             inline_english_mode: false,
+@@ -381,6 +385,8 @@
+             user_store,
+             decoder: LatticeDecoder::new(),
+             async_reranker: None,
++            #[cfg(target_arch = "x86_64")]
++            candidate_ready_callback: None,
+             installed_packs_count: 0,
+             installed_packs_meta: Vec::new(),
+             inline_english_mode: false,
+@@ -483,6 +489,8 @@
+                     .set_reranker(Some(Box::new(MidpointPrefixAdapter {
+                         worker: worker.clone(),
+                     })));
++                #[cfg(target_arch = "x86_64")]
++                worker.set_candidate_ready_callback(self.candidate_ready_callback);
+                 self.async_reranker = Some(worker);
+                 self.sync_tier2_worker();
+             } else {
+@@ -1255,6 +1263,19 @@
+             generation_id: gen_id,
+             ..EngineResponse::default()
+         }
++    }
++
++    /// Set the engine's nonblocking callback for CPU candidate work becoming ready.
++    pub fn set_candidate_ready_callback(&mut self, callback: Option<extern "C" fn(u64, u64)>) {
++        #[cfg(target_arch = "x86_64")]
++        {
++            self.candidate_ready_callback = callback;
++            if let Some(worker) = &self.async_reranker {
++                worker.set_candidate_ready_callback(callback);
++            }
++        }
++        #[cfg(not(target_arch = "x86_64"))]
++        let _ = callback;
+     }
+ 
+     /// Whether neural work can still adjust the visible candidates for this input generation.
+--- a/crates/ffi/include/chime_ffi.h
++++ b/crates/ffi/include/chime_ffi.h
+@@ -43,6 +43,9 @@
+     bool secure_input
+ );
+ char *chime_select_candidate(ChimeEngineHandle *engine, uint64_t session_id, size_t index);
++/* Called on a worker thread. The callback may enqueue but must not call engine APIs. */
++void chime_set_candidate_ready_callback(
++    ChimeEngineHandle *engine, void (*callback)(uint64_t session_id, uint64_t generation_id));
+ bool chime_candidate_adjustment_pending(const ChimeEngineHandle *engine, uint64_t session_id);
+ 
+ char *chime_poll_async_rerank(ChimeEngineHandle *engine, uint64_t session_id);
+--- a/crates/ffi/src/lib.rs
++++ b/crates/ffi/src/lib.rs
+@@ -317,6 +317,24 @@
+     encode_json(&resp)
+ }
+ 
++/// Set a wakeup callback for CPU candidate results or completion. The callback
++/// can run on the worker thread and must only enqueue work, never call into the engine.
++/// A callback already in flight can still run after it is replaced or cleared.
++///
++/// # Safety
++/// `engine` must be null or a valid engine handle exclusively accessed by the caller.
++/// Any callback must stay valid until the engine is freed and its worker has exited.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn chime_set_candidate_ready_callback(
++    engine: *mut ChimeEngineHandle,
++    callback: Option<extern "C" fn(u64, u64)>,
++) {
++    // SAFETY: the caller provides exclusive access to a live handle or null.
++    if let Some(engine) = unsafe { engine.as_mut() } {
++        engine.inner.set_candidate_ready_callback(callback);
++    }
++}
++
+ /// Queries candidate work for the current generation without blocking or draining results.
+ ///
+ /// # Safety
+--- a/crates/neural/src/worker.rs
++++ b/crates/neural/src/worker.rs
+@@ -621,6 +621,8 @@
+                                 false
+                             };
+                             if can_tier2 {
++                                #[cfg(target_arch = "x86_64")]
++                                progress_flag.notify_ready(session_id, generation_id);
+                                 match cmd_rx.recv_timeout(Duration::from_millis(80)) {
+                                     Ok(next_cmd) => {
+                                         pending_cmd = Some(next_cmd);
+@@ -907,6 +909,12 @@
+         submitted
+     }
+ 
++    /// Register a nonblocking wakeup hook for candidate results from the CPU actor.
++    #[cfg(target_arch = "x86_64")]
++    pub fn set_candidate_ready_callback(&self, callback: Option<extern "C" fn(u64, u64)>) {
++        self.candidate_progress.set_ready_callback(callback);
++    }
++
+     /// Whether the current input generation is queued or executing candidate work.
+     #[must_use]
+     pub fn candidate_adjustment_pending(&self, session_id: u64, generation_id: u64) -> bool {
+--- a/macos/Sources/ChimeIME/ChimeBridge.swift
++++ b/macos/Sources/ChimeIME/ChimeBridge.swift
+@@ -402,6 +402,9 @@
+         var lastCaretRect: NSRect
+         var hasObservedCaret: Bool
+         var hadMarkedPreedit: Bool
++        #if arch(x86_64)
++        var candidateGeneration: UInt64 = 0
++        #endif
+         weak var lastClientObject: AnyObject?
+     }
+ 
+@@ -436,6 +439,17 @@
+                 chime_engine_new_with_dirs(supCStr, resCStr)
+             }
+         }
++        #if arch(x86_64)
++        if let handle {
++            chime_set_candidate_ready_callback(handle) { @Sendable sessionId, generationId in
++                Task { @MainActor in
++                    ChimeEngineBridge.shared.candidateResultReady(
++                        sessionId: sessionId, generationId: generationId
++                    )
++                }
++            }
++        }
++        #endif
+         if let cfg = self.getConfig() {
+             self.cachedConfig = cfg
+         }
+@@ -1294,8 +1308,11 @@
+             if let observedCaretRect {
+                 slot.lastCaretRect = observedCaretRect
+                 slot.hasObservedCaret = true
+-                slots[controllerKey] = slot
+-            }
++            }
++            #if arch(x86_64)
++            slot.candidateGeneration = response.generation_id
++            #endif
++            slots[controllerKey] = slot
+             caret = slot.lastCaretRect
+         }
+         CandidatePanel.shared.update(response: response, caretRect: caret)
+@@ -1422,6 +1439,36 @@
+         defer { chime_string_free(rawPtr) }
+         guard let respData = String(cString: rawPtr).data(using: .utf8) else { return nil }
+         return try? JSONDecoder().decode(UserSyncImportReport.self, from: respData)
++    }
++
++    #if arch(x86_64)
++    private func candidateResultReady(sessionId: UInt64, generationId: UInt64) {
++        guard let key = activeControllerKey, pollTasks[key] != nil,
++              let slot = slots[key], slot.sessionId == sessionId,
++              slot.candidateGeneration == generationId, let handle else { return }
++        refreshAsyncCandidates(handle: handle, slot: slot)
++    }
++    #endif
++
++    @discardableResult
++    private func refreshAsyncCandidates(handle: OpaquePointer, slot: ControllerSlot) -> Bool {
++        let rawPtr = chime_poll_async_rerank(handle, slot.sessionId)
++        if let rawPtr {
++            let updated = decodeAndFree(rawPtr)
++            if !updated.candidates.isEmpty || !updated.ghost_text.isEmpty {
++                CandidatePanel.shared.update(
++                    response: updated,
++                    caretRect: slot.lastCaretRect,
++                    preservePosition: true
++                )
++            }
++        }
++        #if arch(x86_64)
++        CandidatePanel.shared.setCandidateAdjustmentPending(
++            chime_candidate_adjustment_pending(handle, slot.sessionId)
++        )
++        #endif
++        return rawPtr != nil
+     }
+ 
+     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {
+@@ -1450,23 +1497,10 @@
+                 #if arch(x86_64)
+                 guard self.activeControllerKey == controllerKey else { return }
+                 #endif
+-                if let rawPtr = chime_poll_async_rerank(handle, sessionId) {
+-                    let updated = self.decodeAndFree(rawPtr)
+-                    if !updated.candidates.isEmpty || !updated.ghost_text.isEmpty {
+-                        CandidatePanel.shared.update(
+-                            response: updated,
+-                            caretRect: slot.lastCaretRect,
+-                            preservePosition: true
+-                        )
+-                    }
+-                    #if !arch(x86_64)
+-                    return
+-                    #endif
+-                }
+                 #if arch(x86_64)
+-                CandidatePanel.shared.setCandidateAdjustmentPending(
+-                    chime_candidate_adjustment_pending(handle, sessionId)
+-                )
++                self.refreshAsyncCandidates(handle: handle, slot: slot)
++                #else
++                if self.refreshAsyncCandidates(handle: handle, slot: slot) { return }
+                 #endif
+             }
+         }
