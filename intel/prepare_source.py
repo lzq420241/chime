@@ -9,6 +9,8 @@ here = Path(__file__).resolve().parent
 source = Path(sys.argv[1]).resolve()
 subprocess.run(['git', 'apply', '--check', str(here / 'compat.patch')], cwd=source, check=True)
 subprocess.run(['git', 'apply', str(here / 'compat.patch')], cwd=source, check=True)
+subprocess.run(['git', 'apply', '--check', str(here / 'candidate-progress.patch')], cwd=source, check=True)
+subprocess.run(['git', 'apply', str(here / 'candidate-progress.patch')], cwd=source, check=True)
 cargo = source / 'Cargo.toml'
 assert '[patch.crates-io]' not in cargo.read_text(), 'Review upstream dependency patches first'
 cargo.write_text(cargo.read_text() + '\n[patch.crates-io]\nmlx-sys = { path = "../vendor/mlx-sys" }\n')
@@ -16,6 +18,8 @@ shutil.copytree(here / 'vendor/mlx-sys', source.parent / 'vendor/mlx-sys', dirs_
 for name, target in [('half_test.rs', 'crates/neural/tests/intel_half.rs'),
                      ('model_probe.rs', 'crates/neural/examples/intel_probe.rs'),
                      ('engine_probe.rs', 'crates/core/examples/intel_engine_probe.rs'),
+                     ('progress_probe.rs', 'crates/core/examples/intel_progress_probe.rs'),
+                     ('candidate_progress.rs', 'crates/neural/src/candidate_progress.rs'),
                      ('timing_tests.rs', 'crates/core/src/intel_timing_tests.rs'),
                      ('worker_tests.rs', 'crates/neural/src/intel_worker_tests.rs'),
                      ('IntelAsyncTiming.swift', 'macos/Sources/ChimeIME/IntelAsyncTiming.swift'),

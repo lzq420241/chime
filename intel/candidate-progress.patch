@@ -1,0 +1,249 @@
+--- a/crates/neural/src/worker.rs
++++ b/crates/neural/src/worker.rs
+@@ -10,4 +10,10 @@
+     time::{Duration, Instant},
+ };
++
++#[cfg(target_arch = "x86_64")]
++#[path = "candidate_progress.rs"]
++mod candidate_progress;
++#[cfg(target_arch = "x86_64")]
++use candidate_progress::CandidateProgress;
+ 
+ use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+@@ -175,4 +181,6 @@
+     tier2_active: Arc<AtomicBool>,
+     worker_busy: Arc<AtomicBool>,
++    #[cfg(target_arch = "x86_64")]
++    candidate_progress: Arc<CandidateProgress>,
+     // Last field: close this handle's sender before joining the last CPU actor.
+     #[cfg(target_arch = "x86_64")]
+@@ -213,4 +221,8 @@
+         let worker_busy = Arc::new(AtomicBool::new(false));
+         let busy_flag = Arc::clone(&worker_busy);
++        #[cfg(target_arch = "x86_64")]
++        let candidate_progress = Arc::new(CandidateProgress::default());
++        #[cfg(target_arch = "x86_64")]
++        let progress_flag = Arc::clone(&candidate_progress);
+ 
+         let _worker_thread = std::thread::spawn(move || {
+@@ -272,4 +284,12 @@
+                 #[cfg(target_arch = "x86_64")]
+                 let cmd = coalesce_cpu_typing(cmd, &cmd_rx, &mut pending_cmd);
++                #[cfg(target_arch = "x86_64")]
++                let _candidate_completion = progress_flag.guard(match &cmd {
++                    ActorCmd::Async(job) | ActorCmd::TimedOrAsync { job, .. } =>
++                        Some((job.session_id, job.generation_id)),
++                    ActorCmd::RouteATimedOrAsync { session_id, generation_id, .. } =>
++                        Some((*session_id, *generation_id)),
++                    _ => None,
++                });
+                 let step_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                     match cmd {
+@@ -713,4 +733,6 @@
+             worker_busy,
+             #[cfg(target_arch = "x86_64")]
++            candidate_progress,
++            #[cfg(target_arch = "x86_64")]
+             _worker_thread: worker_thread,
+         })
+@@ -829,4 +851,6 @@
+             return None;
+         }
++        #[cfg(target_arch = "x86_64")]
++        self.candidate_progress.begin(session_id, generation_id);
+         let (sync_reply_tx, sync_reply_rx) = flume::bounded(1);
+         if matches!(
+@@ -840,4 +864,6 @@
+             Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+         ) {
++            #[cfg(target_arch = "x86_64")]
++            self.candidate_progress.finish(session_id, generation_id);
+             return None;
+         }
+@@ -869,8 +895,24 @@
+     #[must_use]
+     pub fn submit(&self, job: RerankJob) -> bool {
+-        !matches!(
++        #[cfg(target_arch = "x86_64")]
++        let key = (job.session_id, job.generation_id);
++        #[cfg(target_arch = "x86_64")]
++        self.candidate_progress.begin(key.0, key.1);
++        let submitted = !matches!(
+             self.cmd_tx.try_send(ActorCmd::Async(job)),
+             Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+-        )
++        );
++        #[cfg(target_arch = "x86_64")]
++        if !submitted { self.candidate_progress.finish(key.0, key.1); }
++        submitted
++    }
++
++    /// Whether the current input generation is queued or executing candidate work.
++    #[must_use]
++    pub fn candidate_adjustment_pending(&self, session_id: u64, generation_id: u64) -> bool {
++        #[cfg(target_arch = "x86_64")]
++        { self.candidate_progress.pending(session_id, generation_id) }
++        #[cfg(not(target_arch = "x86_64"))]
++        { let _ = (session_id, generation_id); false }
+     }
+ 
+@@ -881,4 +923,8 @@
+     #[must_use]
+     pub fn submit_with_budget(&self, job: RerankJob, budget: Duration) -> Option<Vec<f32>> {
++        #[cfg(target_arch = "x86_64")]
++        let key = (job.session_id, job.generation_id);
++        #[cfg(target_arch = "x86_64")]
++        self.candidate_progress.begin(key.0, key.1);
+         let (sync_reply_tx, sync_reply_rx) = flume::bounded(1);
+         if matches!(
+@@ -887,4 +933,6 @@
+             Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+         ) {
++            #[cfg(target_arch = "x86_64")]
++            self.candidate_progress.finish(key.0, key.1);
+             return None;
+         }
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -1209,4 +1209,16 @@
+             ..EngineResponse::default()
+         }
++    }
++
++    /// Whether neural work can still adjust the visible candidates for this input generation.
++    #[must_use]
++    pub fn candidate_adjustment_pending(&self, session_id: u64) -> bool {
++        self.sessions.iter().find(|s| s.id == session_id).is_some_and(|sess| {
++            !sess.raw_buffer.is_empty()
++                && !sess.candidate_order_locked
++                && self.async_reranker.as_ref().is_some_and(|worker| {
++                    worker.candidate_adjustment_pending(sess.id, sess.generation_id)
++                })
++        })
+     }
+ 
+--- a/crates/ffi/src/lib.rs
++++ b/crates/ffi/src/lib.rs
+@@ -318,4 +318,18 @@
+ }
+ 
++/// Queries candidate work for the current generation without blocking or draining results.
++///
++/// # Safety
++/// `engine` must be null or a valid engine handle.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn chime_candidate_adjustment_pending(
++    engine: *const ChimeEngineHandle,
++    session_id: u64,
++) -> bool {
++    if engine.is_null() { return false; }
++    // SAFETY: the caller provides a valid non-null handle, accessed on the IME actor.
++    unsafe { &*engine }.inner.candidate_adjustment_pending(session_id)
++}
++
+ /// Polls completed asynchronous Stage-2 neural reranks. Returns null if no update is ready,
+ /// or a JSON `EngineResponse` string if `session_id`'s candidates were updated.
+--- a/crates/ffi/include/chime_ffi.h
++++ b/crates/ffi/include/chime_ffi.h
+@@ -44,4 +44,6 @@
+ );
+ char *chime_select_candidate(ChimeEngineHandle *engine, uint64_t session_id, size_t index);
++bool chime_candidate_adjustment_pending(const ChimeEngineHandle *engine, uint64_t session_id);
++
+ char *chime_poll_async_rerank(ChimeEngineHandle *engine, uint64_t session_id);
+ 
+--- a/macos/Sources/ChimeIME/CandidatePanel.swift
++++ b/macos/Sources/ChimeIME/CandidatePanel.swift
+@@ -25,4 +25,8 @@
+ 
+     private let rootStack = NSStackView()
++    #if arch(x86_64)
++    private let candidateSpinner = NSProgressIndicator()
++    private var candidateAdjustmentPending = false
++    #endif
+ 
+     // Composition-session anchor state (cleared on `hide()`)
+@@ -65,4 +69,21 @@
+         rootStack.translatesAutoresizingMaskIntoConstraints = false
+ 
++        #if arch(x86_64)
++        // Reserve a narrow trailing gutter so starting/stopping never moves candidates.
++        rootStack.edgeInsets.right = 28
++        candidateSpinner.style = .spinning
++        candidateSpinner.controlSize = .small
++        candidateSpinner.isDisplayedWhenStopped = false
++        candidateSpinner.isHidden = true
++        candidateSpinner.setAccessibilityLabel("正在调整候选")
++        candidateSpinner.translatesAutoresizingMaskIntoConstraints = false
++        vibrancy.addSubview(candidateSpinner)
++        NSLayoutConstraint.activate([
++            candidateSpinner.widthAnchor.constraint(equalToConstant: 14),
++            candidateSpinner.heightAnchor.constraint(equalToConstant: 14),
++            candidateSpinner.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor, constant: -8),
++            candidateSpinner.topAnchor.constraint(equalTo: vibrancy.topAnchor, constant: 12)
++        ])
++        #endif
+         vibrancy.addSubview(rootStack)
+         NSLayoutConstraint.activate([
+@@ -160,5 +181,21 @@
+     }
+ 
++    /// Visual status only: candidate content and panel geometry remain unchanged.
++    public func setCandidateAdjustmentPending(_ pending: Bool) {
++        #if arch(x86_64)
++        let visiblePending = pending && isVisible
++        guard candidateAdjustmentPending != visiblePending else { return }
++        candidateAdjustmentPending = visiblePending
++        candidateSpinner.isHidden = !visiblePending
++        if visiblePending {
++            candidateSpinner.startAnimation(nil)
++        } else {
++            candidateSpinner.stopAnimation(nil)
++        }
++        #endif
++    }
++
+     public func hide() {
++        setCandidateAdjustmentPending(false)
+         sessionAnchorCaret = nil
+         sessionPlacedAbove = nil
+--- a/macos/Sources/ChimeIME/ChimeBridge.swift
++++ b/macos/Sources/ChimeIME/ChimeBridge.swift
+@@ -1300,4 +1300,12 @@
+         }
+         CandidatePanel.shared.update(response: response, caretRect: caret)
++        #if arch(x86_64)
++        if let handle, let slot = slots[controllerKey] {
++            CandidatePanel.shared.setCandidateAdjustmentPending(
++                pollTasks[controllerKey] != nil
++                    && chime_candidate_adjustment_pending(handle, slot.sessionId)
++            )
++        }
++        #endif
+     }
+ 
+@@ -1395,4 +1403,13 @@
+         pollTasks[controllerKey]?.cancel()
+         pollTasks[controllerKey] = Task { @MainActor [weak self] in
++            #if arch(x86_64)
++            defer {
++                // A cancelled old generation must never hide a newer generation's spinner.
++                if !Task.isCancelled, let self, self.activeControllerKey == controllerKey {
++                    CandidatePanel.shared.setCandidateAdjustmentPending(false)
++                    self.pollTasks.removeValue(forKey: controllerKey)
++                }
++            }
++            #endif
+             #if arch(x86_64)
+             let delays = IntelAsyncTiming.pollDelaysMs
+@@ -1422,4 +1439,9 @@
+                     #endif
+                 }
++                #if arch(x86_64)
++                CandidatePanel.shared.setCandidateAdjustmentPending(
++                    chime_candidate_adjustment_pending(handle, sessionId)
++                )
++                #endif
+             }
+         }

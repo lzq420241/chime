@@ -28,6 +28,7 @@ cargo test --release -p chime-neural intel_cpu_
 cargo test --release -p chime-core intel_cpu_
 cargo build --release -p chime-neural --example intel_probe
 cargo build --release -p chime-core --example intel_engine_probe
+cargo build --release -p chime-core --example intel_progress_probe
 cd macos
 swift build --disable-sandbox -c release -j 2 --scratch-path "$BUILD_ROOT/swift-build" \
     -Xlinker "-L$CARGO_TARGET_DIR/release" -Xlinker -w
@@ -38,6 +39,8 @@ PACKAGE="$REPO_DIR/dist/intel/package"
 CHIME_PACKAGE_DIR="$BUILD_ROOT/model-validation" bash "$INTEL_DIR/fetch-model.command"
 "$CARGO_TARGET_DIR/release/examples/intel_probe" "$BUILD_ROOT/model-validation/model-download/neural" | tee "$REPO_DIR/dist/intel/model-probe.log"
 "$CARGO_TARGET_DIR/release/examples/intel_engine_probe" "$BUILD_ROOT/model-validation/model-download/neural" "$PACKAGE/Chime.app/Contents/Resources" | tee -a "$REPO_DIR/dist/intel/model-probe.log"
+"$CARGO_TARGET_DIR/release/examples/intel_progress_probe" "$BUILD_ROOT/model-validation/model-download/neural" "$PACKAGE/Chime.app/Contents/Resources" | tee -a "$REPO_DIR/dist/intel/model-probe.log"
+grep -q CANDIDATE_PROGRESS_PROBE_PASSED "$REPO_DIR/dist/intel/model-probe.log"
 grep -q ENGINE_TIMING_PROBE_PASSED "$REPO_DIR/dist/intel/model-probe.log"
 grep -q MODEL_PROBE_PASSED "$REPO_DIR/dist/intel/model-probe.log"
 codesign --verify --deep --strict "$PACKAGE/Chime.app"

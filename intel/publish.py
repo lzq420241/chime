@@ -24,6 +24,8 @@ Subsequent app updates use **only lzq420241/chime Intel Releases**. The app veri
 
 Starting with intel-v0.21.0-r2, clients resolve the public Release page directly, avoiding GitHub's anonymous REST API quota. If r1 currently reports an API-limit error, retry its Check for Updates after the quota resets to install this revision.
 
+Candidate progress: the Intel candidate panel shows a small spinner while the current input generation has queued or executing candidate adjustments, and hides it when work finishes. There is no visible status text or candidate movement. Commit/cancel, candidate selection locks, deactivation, timeout and recovered worker failures clear the indicator; an older job cannot hide a newer job's progress. Publication requires the real CPU-model progress probe in addition to the candidate/session regression tests.
+
 Starting with intel-v0.21.0-r3, CPU inference uses a 200 ms typing-pause debounce and a bounded 10-second background polling window. Contextual results can improve the first candidate after the GPU freeze window, while explicit candidate navigation locks the list. Key commits do not consume undisplayed results. Synthetic delayed-result tests and real-model session/context/selection tests must pass before publishing. These changes do not guarantee that every host app exposes surrounding text.\n\nThe app is ad-hoc signed, not Apple notarized. CPU decoding and signed updater tests passed in CI; real macOS input-field interaction still needs user validation. See `provenance.json`, `model-probe.log`, `SHA256SUMS.txt`, and the patched source archive.
 '''
 Path('release-notes.md').write_text(notes)
